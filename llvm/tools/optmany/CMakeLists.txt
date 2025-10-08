@@ -1,0 +1,40 @@
+set(LLVM_LINK_COMPONENTS
+  AllTargetsAsmParsers
+  AllTargetsCodeGens
+  AllTargetsDescs
+  AllTargetsInfos
+  AggressiveInstCombine
+  Analysis
+  AsmParser
+  BitWriter
+  CFGuard
+  CodeGen
+  Core
+  Coroutines
+  Extensions
+  IPO
+  IRReader
+  IRPrinter
+  InstCombine
+  Instrumentation
+  MC
+  ObjCARCOpts
+  Remarks
+  ScalarOpts
+  Support
+  Target
+  TargetParser
+  TransformUtils
+  Vectorize
+  Passes
+  )
+
+add_llvm_tool(optmany
+  PARTIAL_SOURCES_INTENDED
+  main.cpp
+  NewPMDriver.cpp
+  DEPENDS
+  intrinsics_gen
+  SUPPORT_PLUGINS
+  EXPORT_SYMBOLS
+  )

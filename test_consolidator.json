@@ -1,0 +1,7 @@
+{
+    "llvm_clone_directory": ".",
+    "llvm_binary_directory": "build/bin",
+    "llvm_test_directory": "llvm/test",
+    "setup_workers": 16,
+    "min_files_to_merge": 2
+}
