@@ -229,8 +229,5 @@ def find_merge_candidates(
         if len(paths) >= config.min_files_to_merge
     ]
 
-    # Sort candidates by number of files descending (most promising first)
-    merge_candidates.sort(key=lambda candidate: -len(candidate.test_paths))
-    
     return merge_candidates
 

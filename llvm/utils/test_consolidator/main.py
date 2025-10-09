@@ -1,5 +1,6 @@
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -13,20 +14,29 @@ from setup import setup
 from util import *
 
 
+IS_WINDOWS = platform.system() == "Windows"
+
+
 def invoke_lit(test_paths: list[Path], config: Config):
-    command = [
-        "python3",
-        path_absolute_str(config.llvm_binary_directory / "llvm-lit.py"),
+    lit_args = [
         "--xunit-xml-output test_consolidator_report.xml",
         "--report-failures-only",
     ]
+    lit_args.extend([path_absolute_str(p) for p in test_paths])
 
-    env=copy(os.environ)
-    env["PATH"] = f"{env['PATH']}:{path_absolute_str(config.llvm_binary_directory)}"
-
-    command.extend([path_absolute_str(p) for p in test_paths])
-
-    subprocess.call(" ".join(command),stdout=sys.stdout, stderr=sys.stderr)
+    if IS_WINDOWS:
+        command = [
+            "python3",
+            path_absolute_str(config.llvm_binary_directory / "llvm-lit.py"),
+        ]
+        command.extend(lit_args)
+        subprocess.call(" ".join(command),stdout=sys.stdout, stderr=sys.stderr)
+    else:
+        command = [
+            path_absolute_str(config.llvm_binary_directory / "llvm-lit"),
+        ]
+        command.extend(lit_args)
+        os.system(" ".join(command))
 
 
 def benchmark(function_to_benchmark: Callable[[], None], label: str) -> int:
@@ -112,7 +122,7 @@ def run_in_working_directory(working_directory: Path, args: CommandArgs):
         "all-normal": 
             lambda: invoke_lit([other_directory, mergeable_directory], config),
         "all-merged": 
-            lambda: invoke_lit([other_directory, merged_directory, working_directory / "Merged"], config),
+            lambda: invoke_lit([other_directory, merged_directory], config),
         "mergeable-normal": 
             lambda: invoke_lit([mergeable_directory], config),
         "mergeable-merged": 
