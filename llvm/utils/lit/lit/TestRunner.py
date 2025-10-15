@@ -1,4 +1,7 @@
 from __future__ import absolute_import
+import copy
+import ctypes
+import _ctypes
 import errno
 import io
 import itertools
@@ -14,15 +17,26 @@ import tempfile
 import threading
 import typing
 import traceback
+from ctypes import wintypes
 from typing import Optional, Tuple
 from io import StringIO
 
+from lit.Redirect import stdout_redirect, stderr_redirect
 from lit.ShCommands import GlobItem, Command
 import lit.ShUtil as ShUtil
 import lit.Test as Test
 import lit.util
 from lit.util import to_bytes, to_string, to_unicode
 from lit.BooleanExpression import BooleanExpression
+
+
+kUseInprocTools = True
+
+
+if kUseInprocTools:
+    temporaryFileInOutA = tempfile.NamedTemporaryFile(mode="r+b")
+    temporaryFileInOutB = tempfile.NamedTemporaryFile(mode="r+b")
+    temporaryFileErr = tempfile.NamedTemporaryFile(mode="r+b")
 
 
 class InternalShellError(Exception):
@@ -624,6 +638,64 @@ def executeBuiltinColon(cmd, cmd_shenv):
     return ShellCommandResult(cmd, "", "", 0, False)
 
 
+def slowTimeout(f, duration):
+    class R:
+        def __init__(self):
+            self.val = None
+        def set(self, x):
+            self.val = x
+
+    ret = R()
+
+    import multiprocessing
+    p = multiprocessing.Process(target=f)
+    p.start()
+    p.join(duration)
+
+    if p.is_alive():
+        print("TIMEOUT EXCEEDED")
+        p.kill()
+        p.join()
+
+    return ret.val
+
+
+dll = r"C:\Users\bstott\projects\llvm-test-merging\build\bin\FileCheckLib.dll"
+lib = ctypes.cdll.LoadLibrary(dll)
+
+def executeBuiltinFileCheck(cmd, cmd_shenv, fileIn, fileOut, fileErr):
+    args = [str(a) for a in cmd.args]
+    if "--input-file" not in cmd.args and "-input-file" not in cmd.args and fileIn is not None:
+        args.extend([
+            "--input-file",
+            fileIn.name,
+        ])
+
+    args = expand_glob_expressions(args, cmd_shenv.cwd)
+
+    parameters = [a.encode() for a in args]
+    arr = (ctypes.c_char_p * len(parameters))()
+    arr[:] = parameters
+    lib.fileCheckMain.restype = ctypes.c_int
+
+    with stdout_redirect(fileOut), stderr_redirect(fileErr):
+        ret = int(lib.fileCheckMain(len(parameters), arr))
+
+    fileOut.seek(0)
+    out = fileOut.read().decode()
+
+    fileErr.seek(0)
+    err = fileErr.read().decode()
+
+    return ShellCommandResult(
+        cmd, 
+        out,
+        err,
+        ret, 
+        False,
+    )
+
+
 def processRedirects(cmd, stdin_source, cmd_shenv, opened_files):
     """Return the standard fds for cmd after applying redirects
 
@@ -747,379 +819,480 @@ def _expandLateSubstitutions(cmd, arguments, cwd):
 
 
 def _executeShCmd(cmd, shenv, results, timeoutHelper):
-    if timeoutHelper.timeoutReached():
-        # Prevent further recursion if the timeout has been hit
-        # as we should try avoid launching more processes.
-        return None
+    def run():
+        if timeoutHelper.timeoutReached():
+            # Prevent further recursion if the timeout has been hit
+            # as we should try avoid launching more processes.
+            return None
 
-    if isinstance(cmd, ShUtil.Seq):
-        if cmd.op == ";":
-            res = _executeShCmd(cmd.lhs, shenv, results, timeoutHelper)
-            return _executeShCmd(cmd.rhs, shenv, results, timeoutHelper)
+        if isinstance(cmd, ShUtil.Seq):
+            if cmd.op == ";":
+                res = _executeShCmd(cmd.lhs, shenv, results, timeoutHelper)
+                return _executeShCmd(cmd.rhs, shenv, results, timeoutHelper)
 
-        if cmd.op == "&":
-            raise InternalShellError(cmd, "unsupported shell operator: '&'")
+            if cmd.op == "&":
+                raise InternalShellError(cmd, "unsupported shell operator: '&'")
 
-        if cmd.op == "||":
-            res = _executeShCmd(cmd.lhs, shenv, results, timeoutHelper)
-            if res != 0:
-                res = _executeShCmd(cmd.rhs, shenv, results, timeoutHelper)
-            return res
-
-        if cmd.op == "&&":
-            res = _executeShCmd(cmd.lhs, shenv, results, timeoutHelper)
-            if res is None:
+            if cmd.op == "||":
+                res = _executeShCmd(cmd.lhs, shenv, results, timeoutHelper)
+                if res != 0:
+                    res = _executeShCmd(cmd.rhs, shenv, results, timeoutHelper)
                 return res
 
-            if res == 0:
-                res = _executeShCmd(cmd.rhs, shenv, results, timeoutHelper)
-            return res
+            if cmd.op == "&&":
+                res = _executeShCmd(cmd.lhs, shenv, results, timeoutHelper)
+                if res is None:
+                    return res
 
-        raise ValueError("Unknown shell command: %r" % cmd.op)
-    assert isinstance(cmd, ShUtil.Pipeline)
+                if res == 0:
+                    res = _executeShCmd(cmd.rhs, shenv, results, timeoutHelper)
+                return res
 
-    procs = []
-    proc_not_counts = []
-    default_stdin = subprocess.PIPE
-    stderrTempFiles = []
-    opened_files = []
-    named_temp_files = []
-    builtin_commands = set(["cat", "diff"])
-    builtin_commands_dir = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "builtin_commands"
-    )
-    inproc_builtins = {
-        "cd": executeBuiltinCd,
-        "export": executeBuiltinExport,
-        "echo": executeBuiltinEcho,
-        "@echo": executeBuiltinEcho,
-        "mkdir": executeBuiltinMkdir,
-        "popd": executeBuiltinPopd,
-        "pushd": executeBuiltinPushd,
-        "rm": executeBuiltinRm,
-        "ulimit": executeBuiltinUlimit,
-        "umask": executeBuiltinUmask,
-        ":": executeBuiltinColon,
-    }
-    # To avoid deadlock, we use a single stderr stream for piped
-    # output. This is null until we have seen some output using
-    # stderr.
-    for i, j in enumerate(cmd.commands):
-        # Reference the global environment by default.
-        cmd_shenv = shenv
-        args = list(j.args)
-        not_args = []
-        not_count = 0
-        not_crash = False
-        while True:
-            if args[0] == "env":
-                # Create a copy of the global environment and modify it for
-                # this one command. There might be multiple envs in a pipeline,
-                # and there might be multiple envs in a command (usually when
-                # one comes from a substitution):
-                #   env FOO=1 llc < %s | env BAR=2 llvm-mc | FileCheck %s
-                #   env FOO=1 %{another_env_plus_cmd} | FileCheck %s
-                if cmd_shenv is shenv:
-                    cmd_shenv = ShellEnvironment(shenv.cwd, shenv.env, shenv.umask)
-                args = updateEnv(cmd_shenv, args)
-                if not args:
-                    # Return the environment variables if no argument is provided.
-                    env_str = "\n".join(
-                        f"{key}={value}" for key, value in sorted(cmd_shenv.env.items())
-                    )
-                    results.append(
-                        ShellCommandResult(
-                            j, env_str, "", 0, timeoutHelper.timeoutReached(), []
-                        )
-                    )
-                    return 0
-            elif args[0] == "not":
-                not_args.append(args.pop(0))
-                not_count += 1
-                if args and args[0] == "--crash":
-                    not_args.append(args.pop(0))
-                    not_crash = True
-                if not args:
-                    raise InternalShellError(j, "Error: 'not' requires a" " subcommand")
-            elif args[0] == "!":
-                not_args.append(args.pop(0))
-                not_count += 1
-                if not args:
-                    raise InternalShellError(j, "Error: '!' requires a" " subcommand")
+            raise ValueError("Unknown shell command: %r" % cmd.op)
+        assert isinstance(cmd, ShUtil.Pipeline)
+
+        procs_or_inproc_results = []
+        proc_not_counts = []
+        default_stdin = subprocess.PIPE
+        stderrTempFiles = []
+        opened_files = []
+        named_temp_files = []
+        builtin_commands = set(["cat", "diff"])
+        builtin_commands_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "builtin_commands"
+        )
+        inproc_builtins = {
+            "cd": executeBuiltinCd,
+            "export": executeBuiltinExport,
+            "echo": executeBuiltinEcho,
+            "@echo": executeBuiltinEcho,
+            "mkdir": executeBuiltinMkdir,
+            "popd": executeBuiltinPopd,
+            "pushd": executeBuiltinPushd,
+            "rm": executeBuiltinRm,
+            "ulimit": executeBuiltinUlimit,
+            "umask": executeBuiltinUmask,
+            ":": executeBuiltinColon,
+        }
+        # To avoid deadlock, we use a single stderr stream for piped
+        # output. This is null until we have seen some output using
+        # stderr.
+        for i, j in enumerate(cmd.commands):
+            def is_filecheck(cmd):
+                return "filecheck" in cmd.args[0].lower();
+
+            file_b_is_in = (i & 1) == 1
+
+            current_command_is_filecheck = is_filecheck(j)
+            current_command_is_inproc_tool = current_command_is_filecheck
+            
+            if i + 1 < len(cmd.commands):
+                next_command = cmd.commands[i + 1]
+                next_command_is_inproc_tool = is_filecheck(next_command)
             else:
-                break
+                next_command = None
+                next_command_is_inproc_tool = False
 
-        # Handle in-process builtins.
-        #
-        # Handle "echo" as a builtin if it is not part of a pipeline. This
-        # greatly speeds up tests that construct input files by repeatedly
-        # echo-appending to a file.
-        # FIXME: Standardize on the builtin echo implementation. We can use a
-        # temporary file to sidestep blocking pipe write issues.
+            if i - 1 >= 0:
+                last_command = cmd.commands[i - 1]
+                last_command_is_inproc_tool = is_filecheck(last_command)
+            else:
+                last_command = None
+                last_command_is_inproc_tool = False
 
-        # Ensure args[0] is hashable.
-        args[0] = expand_glob(args[0], cmd_shenv.cwd)[0]
-
-        # Expand all late substitutions.
-        args = _expandLateSubstitutions(j, args, cmd_shenv.cwd)
-
-        inproc_builtin = inproc_builtins.get(args[0], None)
-        if inproc_builtin and (args[0] != "echo" or len(cmd.commands) == 1):
-            # env calling an in-process builtin is useless, so we take the safe
-            # approach of complaining.
-            if not cmd_shenv is shenv:
-                raise InternalShellError(
-                    j, "Error: 'env' cannot call '{}'".format(args[0])
-                )
-            if not_crash:
-                raise InternalShellError(
-                    j, "Error: 'not --crash' cannot call" " '{}'".format(args[0])
-                )
-            if len(cmd.commands) != 1:
-                raise InternalShellError(
-                    j,
-                    "Unsupported: '{}' cannot be part" " of a pipeline".format(args[0]),
-                )
-            result = inproc_builtin(Command(args, j.redirects), cmd_shenv)
-            if not_count % 2:
-                result.exitCode = int(not result.exitCode)
-            result.command.args = j.args
-            results.append(result)
-            return result.exitCode
-
-        # Resolve any out-of-process builtin command before adding back 'not'
-        # commands.
-        if args[0] in builtin_commands:
-            args.insert(0, sys.executable)
-            cmd_shenv.env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
-            args[1] = os.path.join(builtin_commands_dir, args[1] + ".py")
-
-        # We had to search through the 'not' commands to find all the 'env'
-        # commands and any other in-process builtin command.  We don't want to
-        # reimplement 'not' and its '--crash' here, so just push all 'not'
-        # commands back to be called as external commands.  Because this
-        # approach effectively moves all 'env' commands up front, it relies on
-        # the assumptions that (1) environment variables are not intended to be
-        # relevant to 'not' commands and (2) the 'env' command should always
-        # blindly pass along the status it receives from any command it calls.
-
-        # For plain negations, either 'not' without '--crash', or the shell
-        # operator '!', leave them out from the command to execute and
-        # invert the result code afterwards.
-        if not_crash:
-            args = not_args + args
-            not_count = 0
-        else:
+            # Reference the global environment by default.
+            cmd_shenv = shenv
+            args = list(j.args)
             not_args = []
+            not_count = 0
+            not_crash = False
+            while True:
+                if args[0] == "env":
+                    # Create a copy of the global environment and modify it for
+                    # this one command. There might be multiple envs in a pipeline,
+                    # and there might be multiple envs in a command (usually when
+                    # one comes from a substitution):
+                    #   env FOO=1 llc < %s | env BAR=2 llvm-mc | FileCheck %s
+                    #   env FOO=1 %{another_env_plus_cmd} | FileCheck %s
+                    if cmd_shenv is shenv:
+                        cmd_shenv = ShellEnvironment(shenv.cwd, shenv.env, shenv.umask)
+                    args = updateEnv(cmd_shenv, args)
+                    if not args:
+                        # Return the environment variables if no argument is provided.
+                        env_str = "\n".join(
+                            f"{key}={value}" for key, value in sorted(cmd_shenv.env.items())
+                        )
+                        results.append(
+                            ShellCommandResult(
+                                j, env_str, "", 0, timeoutHelper.timeoutReached(), []
+                            )
+                        )
+                        return 0
+                elif args[0] == "not":
+                    not_args.append(args.pop(0))
+                    not_count += 1
+                    if args and args[0] == "--crash":
+                        not_args.append(args.pop(0))
+                        not_crash = True
+                    if not args:
+                        raise InternalShellError(j, "Error: 'not' requires a" " subcommand")
+                elif args[0] == "!":
+                    not_args.append(args.pop(0))
+                    not_count += 1
+                    if not args:
+                        raise InternalShellError(j, "Error: '!' requires a" " subcommand")
+                else:
+                    break
 
-        stdin, stdout, stderr = processRedirects(
-            j, default_stdin, cmd_shenv, opened_files
-        )
-
-        # If stderr wants to come from stdout, but stdout isn't a pipe, then put
-        # stderr on a pipe and treat it as stdout.
-        if stderr == subprocess.STDOUT and stdout != subprocess.PIPE:
-            stderr = subprocess.PIPE
-            stderrIsStdout = True
-        else:
-            stderrIsStdout = False
-
-            # Don't allow stderr on a PIPE except for the last
-            # process, this could deadlock.
+            # Handle in-process builtins.
             #
-            # FIXME: This is slow, but so is deadlock.
-            if stderr == subprocess.PIPE and j != cmd.commands[-1]:
-                stderr = tempfile.TemporaryFile(mode="w+b")
-                stderrTempFiles.append((i, stderr))
+            # Handle "echo" as a builtin if it is not part of a pipeline. This
+            # greatly speeds up tests that construct input files by repeatedly
+            # echo-appending to a file.
+            # FIXME: Standardize on the builtin echo implementation. We can use a
+            # temporary file to sidestep blocking pipe write issues.
 
-        # Resolve the executable path ourselves.
-        executable = None
-        # For paths relative to cwd, use the cwd of the shell environment.
-        if args[0].startswith("."):
-            exe_in_cwd = os.path.join(cmd_shenv.cwd, args[0])
-            if os.path.isfile(exe_in_cwd):
-                executable = exe_in_cwd
-        if not executable:
-            # Use the path from cmd_shenv by default, but if the environment variable
-            # is unset (like if the user is using env -i), use the standard path.
-            path = (
-                cmd_shenv.env["PATH"] if "PATH" in cmd_shenv.env else shenv.env["PATH"]
+            # Ensure args[0] is hashable.
+            args[0] = expand_glob(args[0], cmd_shenv.cwd)[0]
+
+            # Expand all late substitutions.
+            args = _expandLateSubstitutions(j, args, cmd_shenv.cwd)
+
+            inproc_builtin = inproc_builtins.get(args[0], None)
+
+            if inproc_builtin and (args[0] != "echo" or len(cmd.commands) == 1):
+                # env calling an in-process builtin is useless, so we take the safe
+                # approach of complaining.
+                if not cmd_shenv is shenv:
+                    raise InternalShellError(
+                        j, "Error: 'env' cannot call '{}'".format(args[0])
+                    )
+                if not_crash:
+                    raise InternalShellError(
+                        j, "Error: 'not --crash' cannot call" " '{}'".format(args[0])
+                    )
+                if len(cmd.commands) != 1:
+                    raise InternalShellError(
+                        j,
+                        "Unsupported: '{}' cannot be part" " of a pipeline".format(args[0]),
+                    )
+                result = inproc_builtin(Command(args, j.redirects), cmd_shenv)
+                if not_count % 2:
+                    result.exitCode = int(not result.exitCode)
+                result.command.args = j.args
+                results.append(result)
+                return result.exitCode
+            
+            # Resolve any out-of-process builtin command before adding back 'not'
+            # commands.
+            if args[0] in builtin_commands:
+                args.insert(0, sys.executable)
+                cmd_shenv.env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+                args[1] = os.path.join(builtin_commands_dir, args[1] + ".py")
+
+            # We had to search through the 'not' commands to find all the 'env'
+            # commands and any other in-process builtin command.  We don't want to
+            # reimplement 'not' and its '--crash' here, so just push all 'not'
+            # commands back to be called as external commands.  Because this
+            # approacsth effectively moves all 'env' commands up front, it relies on
+            # the a
+            # relevant to 'not' commands and (2) the 'env' command should always
+            # blindly pass along the status it receives from any command it calls.
+
+            # For plain negations, either 'not' without '--crash', or the shell
+            # operatostr '!', leave them out from the command to execute and
+            # invert the result code afterwards.
+            if not_crash:
+                args = not_args + args
+                not_count = 0
+            else:
+                not_args = []
+
+            stdin, stdout, stderr = processRedirects(
+                j, default_stdin, cmd_shenv, opened_files
             )
-            executable = lit.util.which(args[0], shenv.env["PATH"])
-        if not executable:
-            raise InternalShellError(j, "%r: command not found" % args[0])
 
-        # Replace uses of /dev/null with temporary files.
-        if kAvoidDevNull:
-            for i, arg in enumerate(args):
-                if isinstance(arg, str) and kDevNull in arg:
-                    f = tempfile.NamedTemporaryFile(delete=False)
-                    f.close()
-                    named_temp_files.append(f.name)
-                    args[i] = arg.replace(kDevNull, f.name)
+            if kUseInprocTools:
+                if file_b_is_in:
+                    tfile_in = temporaryFileInOutB
+                    tfile_out = temporaryFileInOutA
+                else:
+                    tfile_in = temporaryFileInOutA
+                    tfile_out = temporaryFileInOutB
 
-        # Expand all glob expressions
-        args = expand_glob_expressions(args, cmd_shenv.cwd)
+                if stdin == subprocess.PIPE:
+                    if last_command_is_inproc_tool:
+                        stdin = tfile_in
+                    elif current_command_is_inproc_tool:
+                        stdin = tfile_in
 
-        # On Windows, do our own command line quoting for better compatibility
-        # with some core utility distributions.
-        if kIsWindows:
-            args = quote_windows_command(args)
+                if stdout == subprocess.PIPE and (current_command_is_inproc_tool or next_command_is_inproc_tool):
+                    stdout = tfile_out
 
-        # Handle any resource limits. We do this by launching the command with
-        # a wrapper that sets the necessary limits. We use a wrapper rather than
-        # setting the limits in process as we cannot reraise the limits back to
-        # their defaults without elevated permissions.
-        if cmd_shenv.ulimit:
-            executable = sys.executable
-            args.insert(0, sys.executable)
-            args.insert(1, os.path.join(builtin_commands_dir, "_launch_with_limit.py"))
-            for limit in cmd_shenv.ulimit:
-                cmd_shenv.env["LIT_INTERNAL_ULIMIT_" + limit] = str(
-                    cmd_shenv.ulimit[limit]
+                if stderr == subprocess.PIPE and (current_command_is_inproc_tool or next_command_is_inproc_tool):
+                    stderr = temporaryFileErr
+                elif stderr == subprocess.STDOUT and (current_command_is_inproc_tool or next_command_is_inproc_tool):
+                    stdout = tfile_out
+
+
+                # Clear out and error files
+                def clear(f):
+                    f.seek(0)
+                    f.truncate()
+                    f.flush()
+                if tfile_out == stdout:
+                    clear(tfile_out)
+                if temporaryFileErr == stderr:
+                    clear(temporaryFileErr)
+
+                if current_command_is_filecheck:
+                    result = executeBuiltinFileCheck(
+                        Command(args, j.redirects),
+                        cmd_shenv,
+                        stdin,
+                        stdout,
+                        stderr,
+                    )
+
+                    procs_or_inproc_results.append(result)
+                    proc_not_counts.append(not_count)
+                    continue
+
+            # If stderr wants to come from stdout, but stdout isn't a pipe, then put
+            # stderr on a pipe and treat it as stdout.
+            if stderr == subprocess.STDOUT and stdout != subprocess.PIPE:
+                stderr = subprocess.PIPE
+                stderrIsStdout = True
+            else:
+                stderrIsStdout = False
+
+                # Don't allow stderr on a PIPE except for the last
+                # process, this could deadlock.
+                #
+                # FIXME: This is slow, but so is deadlock.
+                if stderr == subprocess.PIPE and j != cmd.commands[-1]:
+                    stderr = tempfile.TemporaryFile(mode="w+b")
+                    stderrTempFiles.append((i, stderr))
+
+            # Resolve the executable path ourselves.
+            executable = None
+            # For paths relative to cwd, use the cwd of the shell environment.
+            if args[0].startswith("."):
+                exe_in_cwd = os.path.join(cmd_shenv.cwd, args[0])
+                if os.path.isfile(exe_in_cwd):
+                    executable = exe_in_cwd
+            if not executable:
+                # Use the path from cmd_shenv by default, but if the environment variable
+                # is unset (like if the user is using env -i), use the standard path.
+                path = (
+                    cmd_shenv.env["PATH"] if "PATH" in cmd_shenv.env else shenv.env["PATH"]
+                )
+                executable = lit.util.which(args[0], shenv.env["PATH"])
+            if not executable:
+                raise InternalShellError(j, "%r: command not found" % args[0])
+
+            # Replace uses of /dev/null with temporary files.
+            if kAvoidDevNull:
+                for i, arg in enumerate(args):
+                    if isinstance(arg, str) and kDevNull in arg:
+                        f = tempfile.NamedTemporaryFile(delete=False)
+                        f.close()
+                        named_temp_files.append(f.name)
+                        args[i] = arg.replace(kDevNull, f.name)
+
+            # Expand all glob expressions
+            args = expand_glob_expressions(args, cmd_shenv.cwd)
+
+            # On Windows, do our own command line quoting for better compatibility
+            # with some core utility distributions.
+            if kIsWindows:
+                args = quote_windows_command(args)
+
+            # Handle any resource limits. We do this by launching the command with
+            # a wrapper that sets the necessary limits. We use a wrapper rather than
+            # setting the limits in process as we cannot reraise the limits back to
+            # their defaults without elevated permissions.
+            if cmd_shenv.ulimit:
+                executable = sys.executable
+                args.insert(0, sys.executable)
+                args.insert(1, os.path.join(builtin_commands_dir, "_launch_with_limit.py"))
+                for limit in cmd_shenv.ulimit:
+                    cmd_shenv.env["LIT_INTERNAL_ULIMIT_" + limit] = str(
+                        cmd_shenv.ulimit[limit]
+                    )
+
+            try:
+                # TODO(boomanaiden154): We currently wrap the subprocess.Popen with
+                # os.umask as the umask argument in subprocess.Popen is not
+                # available before Python 3.9. Once LLVM requires at least Python
+                # 3.9, this code should be updated to use umask argument.
+                old_umask = -1
+                if cmd_shenv.umask != -1:
+                    old_umask = os.umask(cmd_shenv.umask)
+                procs_or_inproc_results.append(
+                    subprocess.Popen(
+                        args,
+                        cwd=cmd_shenv.cwd,
+                        executable=executable,
+                        stdin=stdin,
+                        stdout=stdout,
+                        stderr=stderr,
+                        env=cmd_shenv.env,
+                        close_fds=kUseCloseFDs,
+                        universal_newlines=True,
+                        errors="replace",
+                    )
+                )
+                if kUseInprocTools and next_command_is_inproc_tool:
+                    procs_or_inproc_results[-1].wait()
+
+                if old_umask != -1:
+                    os.umask(old_umask)
+                proc_not_counts.append(not_count)
+                # Let the helper know about this process
+                timeoutHelper.addProcess(procs_or_inproc_results[-1])
+            except OSError as e:
+                raise InternalShellError(
+                    j, "Could not create process ({}) due to {}".format(executable, e)
                 )
 
-        try:
-            # TODO(boomanaiden154): We currently wrap the subprocess.Popen with
-            # os.umask as the umask argument in subprocess.Popen is not
-            # available before Python 3.9. Once LLVM requires at least Python
-            # 3.9, this code should be updated to use umask argument.
-            old_umask = -1
-            if cmd_shenv.umask != -1:
-                old_umask = os.umask(cmd_shenv.umask)
-            procs.append(
-                subprocess.Popen(
-                    args,
-                    cwd=cmd_shenv.cwd,
-                    executable=executable,
-                    stdin=stdin,
-                    stdout=stdout,
-                    stderr=stderr,
-                    env=cmd_shenv.env,
-                    close_fds=kUseCloseFDs,
-                    universal_newlines=True,
-                    errors="replace",
+            if not isinstance(procs_or_inproc_results[-1], ShellCommandResult):
+                # Immediately close stdin for any process taking stdin from us.
+                if stdin == subprocess.PIPE:
+                    procs_or_inproc_results[-1].stdin.close()
+                    procs_or_inproc_results[-1].stdin = None
+
+            # Update the current stdin source.
+            if stdout == subprocess.PIPE:
+                default_stdin = procs_or_inproc_results[-1].stdout
+            elif stderrIsStdout:
+                default_stdin = procs_or_inproc_results[-1].stderr
+            else:
+                default_stdin = subprocess.PIPE
+
+        # Explicitly close any redirected files. We need to do this now because we
+        # need to release any handles we may have on the temporary files (important
+        # on Win32, for example). Since we have already spawned the subprocess, our
+        # handles have already been transferred so we do not need them anymore.
+        for (name, mode, f, path) in opened_files:
+            f.close()
+
+        # FIXME: There is probably still deadlock potential here. Yawn.
+        procData = [None] * len(procs_or_inproc_results)
+        if isinstance(procs_or_inproc_results[-1], ShellCommandResult):
+            procData[-1] = (
+                procs_or_inproc_results[-1].stdout,
+                procs_or_inproc_results[-1].stderr,
+            )
+        else:
+            procData[-1] = procs_or_inproc_results[-1].communicate()
+
+        for i in range(len(procs_or_inproc_results) - 1):
+            if isinstance(procs_or_inproc_results[i], ShellCommandResult):
+                procData[-1] = (
+                    procs_or_inproc_results[-1].stdout,
+                    procs_or_inproc_results[-1].stderr,
                 )
-            )
-            if old_umask != -1:
-                os.umask(old_umask)
-            proc_not_counts.append(not_count)
-            # Let the helper know about this process
-            timeoutHelper.addProcess(procs[-1])
-        except OSError as e:
-            raise InternalShellError(
-                j, "Could not create process ({}) due to {}".format(executable, e)
-            )
-
-        # Immediately close stdin for any process taking stdin from us.
-        if stdin == subprocess.PIPE:
-            procs[-1].stdin.close()
-            procs[-1].stdin = None
-
-        # Update the current stdin source.
-        if stdout == subprocess.PIPE:
-            default_stdin = procs[-1].stdout
-        elif stderrIsStdout:
-            default_stdin = procs[-1].stderr
-        else:
-            default_stdin = subprocess.PIPE
-
-    # Explicitly close any redirected files. We need to do this now because we
-    # need to release any handles we may have on the temporary files (important
-    # on Win32, for example). Since we have already spawned the subprocess, our
-    # handles have already been transferred so we do not need them anymore.
-    for (name, mode, f, path) in opened_files:
-        f.close()
-
-    # FIXME: There is probably still deadlock potential here. Yawn.
-    procData = [None] * len(procs)
-    procData[-1] = procs[-1].communicate()
-
-    for i in range(len(procs) - 1):
-        if procs[i].stdout is not None:
-            out = procs[i].stdout.read()
-        else:
-            out = ""
-        if procs[i].stderr is not None:
-            err = procs[i].stderr.read()
-        else:
-            err = ""
-        procData[i] = (out, err)
-
-    # Read stderr out of the temp files.
-    for i, f in stderrTempFiles:
-        f.seek(0, 0)
-        procData[i] = (procData[i][0], f.read())
-        f.close()
-
-    exitCode = None
-    for i, (out, err) in enumerate(procData):
-        res = procs[i].wait()
-        # Detect Ctrl-C in subprocess.
-        if res == -signal.SIGINT:
-            raise KeyboardInterrupt
-        if proc_not_counts[i] % 2:
-            res = 1 if res == 0 else 0
-        elif proc_not_counts[i] > 1:
-            res = 1 if res != 0 else 0
-
-        # Ensure the resulting output is always of string type.
-        try:
-            if out is None:
-                out = ""
             else:
-                out = to_string(out.decode("utf-8", errors="replace"))
-        except:
-            out = str(out)
-        try:
-            if err is None:
-                err = ""
+                if procs_or_inproc_results[i].stdout is not None:
+                    out = procs_or_inproc_results[i].stdout.read()
+                else:
+                    out = ""
+                if procs_or_inproc_results[i].stderr is not None:
+                    err = procs_or_inproc_results[i].stderr.read()
+                else:
+                    err = ""
+                procData[i] = (out, err)
+
+        # Read stderr out of the temp files.
+        for i, f in stderrTempFiles:
+            f.seek(0, 0)
+            procData[i] = (procData[i][0], f.read())
+            f.close()
+
+        exitCode = None
+        for i, data in enumerate(procData):
+            if isinstance(procs_or_inproc_results[i], ShellCommandResult):
+                res = procs_or_inproc_results[i].exitCode
+                if proc_not_counts[i] % 2:
+                    res = 1 if res == 0 else 0
+                elif proc_not_counts[i] > 1:
+                    res = 1 if res != 0 else 0
+
+                results.append(procs_or_inproc_results[i])
             else:
-                err = to_string(err.decode("utf-8", errors="replace"))
-        except:
-            err = str(err)
+                (out, err) = data
 
-        # Gather the redirected output files for failed commands.
-        output_files = []
-        if res != 0:
-            for (name, mode, f, path) in sorted(opened_files):
-                if path is not None and mode in ("w", "a"):
-                    try:
-                        with open(path, "rb") as f:
-                            data = f.read()
-                    except:
-                        data = None
-                    if data is not None:
-                        output_files.append((name, path, data))
+                res = procs_or_inproc_results[i].wait()
+                # Detect Ctrl-C in subprocess.
+                if res == -signal.SIGINT:
+                    raise KeyboardInterrupt
+                if proc_not_counts[i] % 2:
+                    res = 1 if res == 0 else 0
+                elif proc_not_counts[i] > 1:
+                    res = 1 if res != 0 else 0
 
-        results.append(
-            ShellCommandResult(
-                cmd.commands[i],
-                out,
-                err,
-                res,
-                timeoutHelper.timeoutReached(),
-                output_files,
-            )
-        )
-        if cmd.pipe_err:
-            # Take the last failing exit code from the pipeline.
-            if not exitCode or res != 0:
+                # Ensure the resulting output is always of string type.
+                try:
+                    if out is None:
+                        out = ""
+                    else:
+                        out = to_string(out.decode("utf-8", errors="replace"))
+                except:
+                    out = str(out)
+                try:
+                    if err is None:
+                        err = ""
+                    else:
+                        err = to_string(err.decode("utf-8", errors="replace"))
+                except:
+                    err = str(err)
+
+                # Gather the redirected output files for failed commands.
+                output_files = []
+                if res != 0:
+                    for (name, mode, f, path) in sorted(opened_files):
+                        if path is not None and mode in ("w", "a"):
+                            try:
+                                with open(path, "rb") as f:
+                                    data = f.read()
+                            except:
+                                data = None
+                            if data is not None:
+                                output_files.append((name, path, data))
+
+                results.append(
+                    ShellCommandResult(
+                        cmd.commands[i],
+                        out,
+                        err,
+                        res,
+                        timeoutHelper.timeoutReached(),
+                        output_files,
+                    )
+                )
+            
+            if cmd.pipe_err:
+                # Take the last failing exit code from the pipeline.
+                if not exitCode or res != 0:
+                    exitCode = res
+            else:
                 exitCode = res
-        else:
-            exitCode = res
 
-    # Remove any named temporary files we created.
-    for f in named_temp_files:
-        try:
-            os.remove(f)
-        except OSError:
-            pass
+        # Remove any named temporary files we created.
+        for f in named_temp_files:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
-    if cmd.negate:
-        exitCode = not exitCode
+        if cmd.negate:
+            exitCode = not exitCode
 
-    return exitCode
+        return exitCode
+
+    #return slowTimeout(run, 10)
+    return run()
 
 
 def findColor(line, curr_color):

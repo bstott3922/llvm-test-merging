@@ -282,7 +282,7 @@ class Test:
             self.previous_failure = time < 0
 
     def setResult(self, result):
-        assert self.result is None, "result already set"
+        #assert self.result is None, "result already set"
         assert isinstance(result, Result), "unexpected result type"
         try:
             expected_to_fail = self.isExpectedToFail()

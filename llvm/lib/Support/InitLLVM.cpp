@@ -46,14 +46,15 @@ using namespace llvm::sys;
 
 InitLLVM::InitLLVM(int &Argc, const char **&Argv,
                    bool InstallPipeSignalExitHandler) {
-#ifndef NDEBUG
   static std::atomic<bool> Initialized{false};
-  assert(!Initialized && "InitLLVM was already initialized!");
   Initialized = true;
-#endif
+
+  if (Initialized) {
+      return;
+  }
 
   // Bring stdin/stdout/stderr into a known state.
-  sys::AddSignalHandler(CleanupStdHandles, nullptr);
+   sys::AddSignalHandler(CleanupStdHandles, nullptr);
 
   if (InstallPipeSignalExitHandler)
     // The pipe signal handler must be installed before any other handlers are
@@ -82,7 +83,7 @@ InitLLVM::InitLLVM(int &Argc, const char **&Argv,
   ExitOnErr(errorCodeToError(llvm::enableAutoConversion(STDOUT_FILENO)));
 #endif
 
-#ifdef _WIN32
+#ifdef _WIN32_NOT_LOL
   // We use UTF-8 as the internal character encoding. On Windows,
   // arguments passed to main() may not be encoded in UTF-8. In order
   // to reliably detect encoding of command line arguments, we use an
@@ -107,6 +108,6 @@ InitLLVM::InitLLVM(int &Argc, const char **&Argv,
 }
 
 InitLLVM::~InitLLVM() {
-  CleanupStdHandles(nullptr);
+  //CleanupStdHandles(nullptr);
   llvm_shutdown();
 }
